@@ -1,22 +1,40 @@
 # idmind_imu
 
-ROS 2 wrappers for the IMUs used on IDMind robots.
+ROS 2 driver for the IMU used on IDMind robots, the [TinkerForge IMU Brick 2.0](https://www.tinkerforge.com/en/doc/Hardware/Bricks/IMU_V2_Brick.html)
+(BNO-055, connected over USB through BrickDaemon). It provides one node, `idmind_imu`
+(executable `imu_node`), which publishes orientation, angular velocity, linear acceleration,
+magnetic field, gravity and temperature, with covariances measured from the live signal, and
+reports connection, data-flow and calibration health on `/diagnostics`.
 
-The package is split into a **hardware-agnostic node** and a **driver layer**. The node owns
-all ROS concerns (parameters, topics, diagnostics, watchdog); each driver owns one IMU model
-and reports readings as SI-unit samples. Supporting a new IMU means adding one driver file,
-not another node.
+The package is written in C++ (`ament_cmake`) and is split into a hardware-agnostic node (all
+ROS concerns: parameters, topics, diagnostics, watchdog) and a driver layer (one file per IMU
+model, `brick_v2` today). Tested on Ubuntu 22.04 with ROS 2 Humble.
 
-Currently shipped drivers:
+## Quickstart
 
-| `driver` | Hardware |
-|---|---|
-| `brick_v2` | [TinkerForge IMU Brick 2.0](https://www.tinkerforge.com/en/doc/Hardware/Bricks/IMU_V2_Brick.html) (BNO-055) |
+On TAGU the full stack starts the IMU for you (`ros2 launch tagu_bringup start_robot.launch.py`,
+or `simulation:=True`, where a simulated node with the same interface replaces this one).
+To run only this package on a robot:
 
-Written in **C++** (`ament_cmake`). Tested on **Ubuntu 22.04** with **ROS 2 Humble**, and
-also builds and passes its tests on **ROS 2 Jazzy**.
+```bash
+# BrickDaemon must be running (see Prerequisites below)
+cd ~/ros2_tagu_base
+colcon build --symlink-install --packages-select idmind_imu
+source install/setup.bash
 
----
+ros2 launch idmind_imu idmind_imu_brick.launch.py robot_name:=tagu
+```
+
+The launch file names the node `imu_node`, so with `robot_name:=tagu` the topics are
+`/tagu/imu_node/...`. See it working:
+
+```bash
+ros2 topic echo /tagu/imu_node/imu
+ros2 service call /tagu/imu_node/ready std_srvs/srv/Trigger
+```
+
+Without the launch file: `ros2 run idmind_imu imu_node --ros-args -p driver:=brick_v2 -p imu_frame:=imu`
+(the node is then called `idmind_imu`).
 
 ## Prerequisites
 
@@ -47,37 +65,30 @@ install, and `rosdep install` works unmodified.
 
 The device UID is discovered automatically by enumeration; you do not need to configure it.
 
-## Build and run
+## Nodes
 
-```bash
-cd ~/ros2_ws
-colcon build --symlink-install --packages-select idmind_imu
-source install/setup.bash
+### `idmind_imu` (executable `imu_node`)
 
-ros2 launch idmind_imu idmind_imu_brick.launch.py
-```
+Reads the IMU through the selected driver, publishes the data topics, and runs a watchdog that
+detects a silent or frozen stream and recovers from it (see Diagnostics). The node is named
+`idmind_imu` by default and topic names are relative to the node, so under the shipped launch
+file (which renames it `imu_node`) they are `<namespace>/imu_node/...`.
 
-Launch arguments: `robot_name` (namespace), `imu_cfg` (parameter file), `log_level`
-(default `warn`), and `diagnostics_topic` (default `/diagnostics`; set it to the robot's
-region, e.g. `/diagnostics/base`).
+The executables `imu_brick_node` and `imu_brick_node_v2` run the same node; they are kept so
+existing launch files keep working.
 
-Or directly, selecting a driver:
+#### Usage
 
-```bash
-ros2 run idmind_imu imu_node --ros-args -p driver:=brick_v2 -p imu_frame:=imu
-```
+`ros2 launch idmind_imu idmind_imu_brick.launch.py`
 
----
+| Argument | Default | Description |
+|---|---|---|
+| `robot_name` | `` (empty) | Namespace of the node |
+| `imu_cfg` | `config/idmind_imu.yaml` of this package | Parameter file. TAGU uses `tagu_bringup/config/tagu_imu.yaml` (`imu_frame: tagu/imu`) |
+| `log_level` | `warn` | Log level of the node |
+| `diagnostics_topic` | `/diagnostics` | Topic the node's diagnostics are published on (remapped from `/diagnostics`) |
 
-## Node: `imu_node`
-
-The node is named **`idmind_imu`**, and topic names are built from the node name — so with the
-shipped launch file the topics are `/idmind_imu/...`.
-
-The console scripts `imu_brick_node` and `imu_brick_node_v2` also exist and run this same
-node; they are retained so existing launch files keep working.
-
-### Parameters
+#### Parameters
 
 All are dynamically reconfigurable (`ros2 param set`); hardware-relevant changes are pushed
 to the driver immediately rather than polled.
@@ -128,7 +139,7 @@ batch is left unapplied.
 preserves historical behaviour and reports gravity-compensated acceleration. Consumers such
 as `robot_localization` generally expect gravity to be *included*; use `raw` for those.
 
-### Published topics
+#### Published topics
 
 | Topic | Type | Notes |
 |---|---|---|
@@ -138,14 +149,14 @@ as `robot_localization` generally expect gravity to be *included*; use `raw` for
 | `~/gravity` | `geometry_msgs/Vector3Stamped` | Gravity vector (m/s²) |
 | `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | Published at 1 Hz by `diagnostic_updater`; remapped by the `diagnostics_topic` launch argument |
 
-### Services
+#### Services
 
 | Name | Type | Description |
 |---|---|---|
 | `~/ready` | `std_srvs/Trigger` | `success` only when the state is `RUNNING` and data is fresh. `message` is `<node> is ready` or `<node> is not ready: <reason>` (ADR 0044): the state and its most severe active code (`DISCONNECTED (IMU_CONNECT_FAILED)`, `NO_DEVICE (IMU_DEVICE_MISSING)`, `RECOVERING (...)`), else `no fresh IMU data` (no sample for `timeout` s), else `watchdog exception: <what>` (cleared by the next good watchdog tick) |
 | `~/standby` | `std_srvs/SetBool` | `data: true` suspends all data-topic publishing; `data: false` resumes it. Samples keep arriving from the driver while suspended, so the watchdog, diagnostics and the noise estimate stay live (the `standby` key in the "Data flow" diagnostic reflects the current state). |
 
-### Covariances
+#### Covariances
 
 - Off-diagonal terms are always exactly zero — the matrices are strictly diagonal.
 - **Covariance is measured from the live signal, but never below the configured one.** Each
@@ -202,7 +213,7 @@ Expect the orientation covariance to start large and shrink as the BNO-055 calib
 is intentional and honest; consumers that previously saw a fixed `1e-4` will now see
 orientation de-weighted during warm-up.
 
-### Diagnostics
+#### Diagnostics
 
 Status is reported on `/diagnostics` only, as severity levels plus KeyValues, by three tasks:
 **Connection**, **Data flow** and **Calibration**. Every task has an `active_codes` key, a
@@ -315,3 +326,8 @@ unanswered enumerate, and an unanswered getter.
 
 Every wait in the suite polls against a hard deadline rather than sleeping, so a regression
 surfaces as a fast, clear failure instead of a hang.
+
+## Contact
+
+IDMind support: support@idmind.pt · +351 217 102 575. Issues: on the GitHub repository of this
+package (`idmind-robotics/idmind_imu`).
