@@ -19,6 +19,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterFile
 
 
 def generate_launch_description():
@@ -55,7 +56,7 @@ def generate_launch_description():
         namespace=LaunchConfiguration('robot_name'),
         output='screen',
         emulate_tty=True,
-        parameters=[LaunchConfiguration('imu_cfg')],
+        parameters=[ParameterFile(LaunchConfiguration('imu_cfg'), allow_substs=True)],
         arguments=["--ros-args", "--log-level", LaunchConfiguration('log_level')],
         remappings=[('/diagnostics', LaunchConfiguration('diagnostics_topic'))],
     )
