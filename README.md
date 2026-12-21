@@ -84,7 +84,7 @@ existing launch files keep working.
 | Argument | Default | Description |
 |---|---|---|
 | `robot_name` | `` (empty) | Namespace of the node |
-| `imu_cfg` | `config/idmind_imu.yaml` of this package | Parameter file. TAGU uses `tagu_bringup/config/tagu_imu.yaml` (`imu_frame: tagu/imu`) |
+| `imu_cfg` | `config/idmind_imu.yaml` of this package | Parameter file. TAGU uses `tagu_bringup/config/tagu_imu.yaml` (`imu_frame: tagu/imu`). It may use launch substitutions, e.g. `$(var robot_name)/...` frames (base ADR 0059). |
 | `log_level` | `warn` | Log level of the node |
 | `diagnostics_topic` | `/diagnostics` | Topic the node's diagnostics are published on (remapped from `/diagnostics`) |
 
