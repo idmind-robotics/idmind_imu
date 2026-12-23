@@ -15,5 +15,8 @@
   <depend>sensor_msgs</depend>
   <!-- IDMind packages -->
   <depend>idmind_serial2</depend>
+  <depend>nav_msgs</depend>
+  <depend>std_srvs</depend>
+  <exec_depend>idmind_loop</exec_depend>
 
 </package>

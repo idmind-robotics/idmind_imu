@@ -1,78 +1,82 @@
 #!/usr/bin/env python
 
 import rospy
+from math import atan2, sin, cos, pi
 from sensor_msgs.msg import Imu
-from idmind_raposa.msg import Log
-from serial import SerialException
-from geometry_msgs.msg import Quaternion
-from tf_conversions import transformations
+from nav_msgs.msg import Odometry
+from idmind_loop.msg import Log
 from std_srvs.srv import Trigger, TriggerResponse
 from idmind_serial2.idmind_serialport import IDMindSerial
+from razor_filter import RazorFilter
 
 VERBOSE = 3
 LOGS = 3
+G = 9.80665
 
 
 class IDMindIMU:
     """
-    This class extracts data from the Sparkfun Razor M0 9DoF IMU.
-    The .ino file must be uploaded to the unit. It will publish to /imu the values of orientation, angular velocity
-    and linear acceleration.
-    In case the connection is lost, it will try to reconnect.
-
-    TODO: Allow for calibration of components
+    This class extracts data from the Sparkfun Razor M0 9DoF IMU, running idmind_imu_stream.ino.
+    It publishes the heading (yaw only), angular velocity (rad/s) and linear acceleration (m/s^2) in /imu.
+    Each message is stamped with the time of the measurement, up to 0.7 s ago (see razor_filter.py).
+    In case the connection is lost, it will try to reconnect and carry on from the heading in /odom.
     """
     def __init__(self):
 
         # Logging
         self.logging = rospy.Publisher("/idmind_logging", Log, queue_size=10)
-        self.val_exc = 0
 
-        # Connect to IMU
-        self.connection()
-
-        self.imu_reading = Imu()
-        self.calibration = False
-        self.imu_offset = Quaternion()
-        self.imu_offset.w = -1
+        self.filter = RazorFilter()
+        self.odom_yaw = 0.
+        self.moving_time = rospy.Time.now()
+        self.wheel_time = None
 
         self.imu_pub = rospy.Publisher("/imu", Imu, queue_size=10)
-
+        rospy.Subscriber("/odom", Odometry, self.update_odom)
+        rospy.Subscriber("/wheel_odom", Odometry, self.update_wheels)
         rospy.Service("/idmind_razor/calibration", Trigger, self.request_calibration)
+
+        # Connect to IMU
+        self.ser = None
+        self.connection()
+
+    def update_odom(self, msg):
+        q = msg.pose.pose.orientation
+        self.odom_yaw = 2 * atan2(q.z, q.w)
+
+    def update_wheels(self, msg):
+        self.wheel_time = rospy.Time.now()
+        if abs(msg.twist.twist.linear.x) > 0.001 or abs(msg.twist.twist.angular.z) > 0.005:
+            self.moving_time = self.wheel_time
+
+    def still_time(self):
+        """ For how long the wheels have been stopped (s). 0 if they are not reporting """
+        now = rospy.Time.now()
+        if self.wheel_time is None or (now - self.wheel_time).to_sec() > 0.5:
+            self.moving_time = now
+        return (now - self.moving_time).to_sec()
 
     def connection(self):
         """
-        Function that connects to IMU port. Tries /dev/idmind-imu (created by udev rules) and then tries all ttyACM ports
-        Repeats until found
-        :return:
+        Connects to /dev/idmind-imu (created by udev rules). Repeats until found.
+        Other ttyACM ports are not tried: one of them is the back laser.
         """
-        connected = False
-        while not connected and not rospy.is_shutdown():
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception as err:
+                self.log("Unable to close IMU port: {}".format(err), 2)
+        while not rospy.is_shutdown():
             try:
                 self.ser = IDMindSerial("/dev/idmind-imu", baudrate=115200, timeout=1)
-                connected = True
-            except SerialException:
-                self.log("Unable to connect to /dev/idmind-imu.", 2)
+                # The sensor may have restarted from zero
+                self.filter.lost()
+                self.filter.align(self.odom_yaw)
+                self.log("Connected to IMU", 2)
+                return
             except Exception as serial_exc:
-                self.log(serial_exc, 2)
-            if not connected:
-                for i in range(0,10):
-                    try:
-                        self.ser = IDMindSerial("/dev/ttyACM"+str(i), baudrate=115200, timeout=0.5)
-                        connected = True
-                        break
-                    except KeyboardInterrupt:
-                        self.log("Node shutdown by user.", 2)
-                        raise KeyboardInterrupt()
-                    except SerialException:
-                        self.log("Unable to connect to /dev/ttyACM"+str(i), 2)
-                    except Exception as serial_exc:
-                        self.log(serial_exc, 2)
-            if not connected:
-                self.log("IMU not found. Waiting 5 secs to try again.", 1)
-                rospy.sleep(5)
-
-        return connected
+                self.log("Unable to connect to IMU, trying again: {}".format(serial_exc), 2)
+                rospy.sleep(1)
 
     def log(self, msg, msg_level, log_level=-1):
         """
@@ -89,141 +93,47 @@ class IDMindIMU:
             self.logging.publish(rospy.Time.now().to_sec(), rospy.get_name(), msg)
 
     def request_calibration(self, _req):
-        self.calibration = True
+        """ The current orientation becomes zero """
+        self.filter.align(0.)
         return TriggerResponse(True, "Requesting calibration")
-
-    def calibrate_imu(self):
-        """
-        This method will save the current orientation as the offset. All future publications will be adjusted in relation
-        to the saved orientation
-        :return:
-        """
-        self.log("Calibrating IMU", 3)
-        r = rospy.Rate(20)
-        calibrated = False
-        reads = 0
-        while not calibrated and not rospy.is_shutdown():
-            try:
-                reads = reads + 1
-                imu_data = self.ser.read_until("\r\n").split(" | ")
-                if reads > 100:
-                    s = imu_data[0]
-                    s_data = s.split(" ")
-                    if s_data[0] == "Q:":
-                        self.imu_offset.w = -float(s_data[1])
-                        self.imu_offset.x = float(s_data[2])
-                        self.imu_offset.y = float(s_data[3])
-                        self.imu_offset.z = float(s_data[4])
-                        calibrated = True
-                        self.calibration = False
-                    else:
-                        rospy.logwarn("{}: IMU is giving bad answers - {}".format(rospy.get_name(), s_data[0]))
-                else:
-                    if reads == 1:
-                        self.log("Discarding 100 readings for calibration", 3)
-                    # rospy.loginfo(reads)
-                r.sleep()
-
-            except KeyboardInterrupt:
-                raise KeyboardInterrupt()
 
     def update_imu(self):
         """
-        Reads all characters in the buffer until finding \r\n
-        Messages should have the following format: "Q: w x y z | A: x y z | G: x y z"
-        :return:
+        Reads one line, "Q: w x y z | A: x y z | G: x y z", and publishes it if it can be used.
+        Nothing is published otherwise: old values must not look like new ones.
         """
-        # Create new message
-        try:
-            imuMsg = Imu()
-            # Set the sensor covariances
-            imuMsg.orientation_covariance = [
-                0.0025, 0, 0,
-                0, 0.0025, 0,
-                0, 0, 0.0025
-            ]
-            imuMsg.angular_velocity_covariance = [
-                0.02, 0, 0,
-                0, 0.02, 0,
-                0, 0, 0.02
-            ]
-            imuMsg.linear_acceleration_covariance = [
-                0.04, 0, 0,
-                0, 0.04, 0,
-                0, 0, 0.04
-            ]
+        line = self.ser.readline()
+        if len(line) == 0:
+            self.log("IMU is not answering", 2)
+            return
+        res = self.filter.feed(rospy.Time.now().to_sec(), line, self.still_time())
+        if res is None:
+            return
+        stamp, yaw, values = res
 
-            imu_data = self.ser.read_until("\r\n")
-            if len(imu_data) == 0:
-                self.log("IMU is not answering", 2)
-                return
-            dev_data = imu_data.split(" | ")
-            for d in dev_data:
-                values = d.split(" ")
-                if values[0] == "Q:":
-                    q1 = Quaternion()
-                    q1.x = float(values[2])
-                    q1.y = float(values[3])
-                    q1.z = float(values[4])
-                    q1.w = float(values[1])
-                    q_off = self.imu_offset
-
-                    new_q = transformations.quaternion_multiply([q1.x, q1.y, q1.z, q1.w],
-                                                                [q_off.x, q_off.y, q_off.z, q_off.w])
-                    imuMsg.orientation.x = new_q[0]
-                    imuMsg.orientation.y = new_q[1]
-                    imuMsg.orientation.z = new_q[2]
-                    imuMsg.orientation.w = new_q[3]
-                elif values[0] == "A:":
-                    imuMsg.linear_acceleration.x = float(values[1])
-                    imuMsg.linear_acceleration.y = float(values[2])
-                    imuMsg.linear_acceleration.z = float(values[3])
-                elif values[0] == "G:":
-                    imuMsg.angular_velocity.x = float(values[1])
-                    imuMsg.angular_velocity.y = float(values[2])
-                    imuMsg.angular_velocity.z = float(values[3])
-                else:
-                    self.log("{}: IMU is giving bad answers - {}".format(rospy.get_name(), imu_data), 5)
-                    self.log(values[0], 5)
-                    return
-            # Handle message header
-            imuMsg.header.frame_id = "base_link_imu"
-            imuMsg.header.stamp = rospy.Time.now()+rospy.Duration(0.5)
-            self.imu_reading = imuMsg
-
-        except SerialException as serial_exc:
-            self.log("SerialException while reading from IMU: {}".format(serial_exc), 3)
-            self.calibration = True
-        except ValueError as val_err:
-            self.log("Value error from IMU data - {}".format(val_err), 5)
-            self.val_exc = self.val_exc + 1
-        except Exception as imu_exc:
-            self.log(imu_exc, 3)
-            raise imu_exc
-
-
-    def publish_imu(self):
-        self.imu_pub.publish(self.imu_reading)
+        msg = Imu()
+        msg.header.frame_id = "base_link_imu"
+        msg.header.stamp = rospy.Time.from_sec(stamp)
+        msg.orientation.z = sin(yaw / 2)
+        msg.orientation.w = cos(yaw / 2)
+        msg.orientation_covariance = [0.0003, 0, 0, 0, 0.0003, 0, 0, 0, 0.0003]
+        msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z = [v * G for v in values[4:7]]
+        msg.linear_acceleration_covariance = [0.04, 0, 0, 0, 0.04, 0, 0, 0, 0.04]
+        msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z = [v * pi / 180 for v in values[7:]]
+        msg.angular_velocity_covariance = [0.02, 0, 0, 0, 0.02, 0, 0, 0, 0.02]
+        self.imu_pub.publish(msg)
 
     def start(self):
-
-        r = rospy.Rate(20)
+        # No Rate: readline() waits for the device
         while not rospy.is_shutdown():
             try:
-                self.log("Bytes waiting: {}".format(self.ser.in_waiting), 5)
-                if self.calibration:
-                    self.calibrate_imu()
-                else:
-                    self.update_imu()
-                    self.publish_imu()
-                r.sleep()
+                self.update_imu()
             except KeyboardInterrupt:
-                self.log("{}: Shutting down by user".format(rospy.get_name()), 2)
+                self.log("Shutting down by user", 2)
                 break
-            except IOError as io_exc:
-                self.log("Lost connection to IMU", 3)
-                if not self.connection():
-                    rospy.sleep(2)
+            except Exception as err:
+                self.log("Lost connection to IMU: {}".format(err), 2)
+                self.connection()
 
 
 if __name__ == "__main__":
